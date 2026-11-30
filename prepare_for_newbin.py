@@ -17,8 +17,12 @@ import pandas as pd
 
 # 引入 newbin 自身的 k-mer 生成逻辑以保证 100% 算法一致性
 import sys
-sys.path.insert(0, os.path.abspath("newbin/newbin"))
-from newbin.generate_kmer import generate_feature_mapping, _build_lut_4mer
+try:
+    sys.path.insert(0, os.path.abspath("newbin/newbin"))
+    from newbin.generate_kmer import generate_feature_mapping, _build_lut_4mer
+except ModuleNotFoundError:
+    sys.path.insert(0, os.path.abspath("Code"))
+    from generate_kmer import generate_feature_mapping, _build_lut_4mer
 
 
 def extract_4mer_matrix(sequences: list, kmer_dict: dict, kmer_len: int = 4, eps: float = 1e-5) -> np.ndarray:
@@ -55,7 +59,63 @@ def extract_4mer_matrix(sequences: list, kmer_dict: dict, kmer_len: int = 4, eps
     return matrix
 
 
-def convert_sample(data_dir: Path, sample_id: str, output_dir: Path, min_len: int = 1000, top_n: int = None):
+def build_must_link_pairs(df_ctg: pd.DataFrame, pairs_per_contig: int = 5, seed: int = 42) -> pd.DataFrame:
+    """
+    基于同 genome_id 构建对比学习正样本对 (must_link)，支持稀疏采样以避免组合爆炸。
+
+    Parameters
+    ----------
+    df_ctg : pd.DataFrame
+        包含 `ctg_id` 和 `genome_id` 列的 contig 表（已完成长度和数量过滤）。
+    pairs_per_contig : int, optional (default=5)
+        同一 genome_id 下，每条 contig 最多随机抽取多少个同组伙伴 contig 配成正样本对：
+        - > 0：每条 contig 从其余 n-1 条同组 contig 中不放回抽样 pairs_per_contig 个伙伴（随后无向去重）；
+               可在保证每条 contig 都参与拉近的同时，把总边数控制在线性规模，避免大基因组 C(n,2) 组合爆炸。
+        - <= 0（如 0）：不做稀疏限制，生成同组内全量两两配对。
+    seed : int, optional (default=42)
+        随机抽样种子，保证每次生成的正样本对可复现。
+    """
+    valid_df = df_ctg.dropna(subset=["ctg_id", "genome_id"])
+    rng = np.random.default_rng(seed)
+    all_pairs = []
+
+    for _, group in valid_df.groupby("genome_id", sort=False):
+        ctgs = group["ctg_id"].astype(str).tolist()
+        n = len(ctgs)
+        if n < 2:
+            continue
+
+        # pairs_per_contig <= 0 表示全量配对；若已 >= n - 1，全量配对也不会超过抽样上限
+        if pairs_per_contig <= 0 or pairs_per_contig >= n - 1:
+            for i in range(n):
+                ci = ctgs[i]
+                for j in range(i + 1, n):
+                    all_pairs.append((ci, ctgs[j]))
+        else:
+            seen = set()
+            for i in range(n):
+                # 在除自身外的 n-1 条同组 contig 中随机选 pairs_per_contig 个伙伴
+                partners = rng.choice(n - 1, size=pairs_per_contig, replace=False)
+                for p in partners:
+                    # 将 [0, n-2] 的抽样下标跳过自身下标 i，映射到 [0, n-1] \ {i}
+                    j = int(p + 1 if p >= i else p)
+                    # 按 (min, max) 规范化为无向边并去重，避免 (i, j) 与 (j, i) 重复输出
+                    a, b = (i, j) if i < j else (j, i)
+                    if (a, b) not in seen:
+                        seen.add((a, b))
+                        all_pairs.append((ctgs[a], ctgs[b]))
+
+    return pd.DataFrame(all_pairs, columns=["ctg1", "ctg2"])
+
+
+def convert_sample(
+    data_dir: Path,
+    sample_id: str,
+    output_dir: Path,
+    min_len: int = 1000,
+    top_n: int = None,
+    must_pairs_per_contig: int = 5,
+):
     output_dir.mkdir(parents=True, exist_ok=True)
     if top_n:
         print(f"\n>> 正在为样本 [{sample_id}] 提取前 {top_n} 条数据并准备 NewBin 极简测试集...")
@@ -80,16 +140,22 @@ def convert_sample(data_dir: Path, sample_id: str, output_dir: Path, min_len: in
     df_ctg = df_ctg[df_ctg["len"] >= min_len].copy()
     if top_n is not None and top_n > 0:
         df_ctg = df_ctg.head(top_n).copy()
-
+    print("df_ctg.head()",df_ctg.head())
     fa_path = output_dir / "contigs.fa"
     with open(fa_path, "w", encoding="utf-8") as f_fa:
         for _, row in df_ctg.iterrows():
             f_fa.write(f">{row['ctg_id']}\n{row['ctg_sequence']}\n")
     print(f"   已生成标准 FASTA 文件: {fa_path} ({len(df_ctg)} 条 contigs)")
 
-    gt_path = output_dir / "ground_truth.tsv"
+    gt_path = output_dir / "ground_truth.tsv" ##记录当前所在样本下contig所属的类别
     df_ctg[["ctg_id", "genome_id"]].to_csv(gt_path, sep="\t", index=False)
     print(f"   已生成真值评估标签: {gt_path}")
+
+    # 1.5 基于同 genome_id 生成对比学习正样本对 must_link.csv (无表头两列: ctg1,ctg2)
+    must_df = build_must_link_pairs(df_ctg, pairs_per_contig=must_pairs_per_contig)
+    ml_path = output_dir / "must_link.csv"
+    must_df.to_csv(ml_path, index=False, header=False)
+    print(f"   已生成对比学习正样本对: {ml_path} ({len(must_df)} 对)")
 
     # 2. 计算 136 维 k-mer 特征
     print("2. 计算 136 维 4-mer 组成频率矩阵...")
@@ -169,19 +235,32 @@ def convert_sample(data_dir: Path, sample_id: str, output_dir: Path, min_len: in
 
     print(f"\n[OK] 样本 [{sample_id}] 数据转换完成，已完全适配 NewBin！")
     print(f"你现在可以直接使用 NewBin 跑如下命令：")
-    print(f"  1. 训练模型: python -m newbin.main train_self -d {data_csv_path} -o {output_dir}")
-    print(f"  2. 聚类分箱: python -m newbin.main bin -i {fa_path} -d {data_csv_path} --model-path {output_dir}/model.pt --pe-links {output_dir}/pe_links.csv -o {output_dir}")
+    # print(f"  1. 训练模型: python -m newbin.main train_self -d {data_csv_path} -o {output_dir}")
+    # print(f"  2. 聚类分箱: python -m newbin.main bin -i {fa_path} -d {data_csv_path} --model-path {output_dir}/model.pt --pe-links {output_dir}/pe_links.csv -o {output_dir}")
 
 
 def main():
     parser = argparse.ArgumentParser(description="将联调数据转换为 NewBin 标准输入")
     parser.add_argument("--data_dir", type=str, default="数据/联调数据", help="联调数据目录")
     parser.add_argument("--sample", type=str, default="Mar_0", help="要处理的样本编号 (例如 Mar_0)")
-    parser.add_argument("--output_dir", type=str, default="newbin_run/Mar_0", help="输出目录")
+    # parser.add_argument("--output_dir", type=str, default=None, help="输出目录 (默认: newbin_run/<sample>)")
     parser.add_argument("--top_n", type=int, default=None, help="仅提取前 N 条 contig 用于快速联调/冒烟测试 (例如 5)")
+    parser.add_argument(
+        "--must_pairs_per_contig",
+        type=int,
+        default=5,
+        help="每条 contig 从同 genome_id 中采样的正样本对数，0 表示全量两两配对 (默认: 5)",
+    )
     args = parser.parse_args()
 
-    convert_sample(Path(args.data_dir), args.sample, Path(args.output_dir), top_n=args.top_n)
+    output_dir = Path("newbin_run") / args.sample
+    convert_sample(
+        Path(args.data_dir),
+        args.sample,
+        output_dir,
+        top_n=args.top_n,
+        must_pairs_per_contig=args.must_pairs_per_contig,
+    )
 
 
 if __name__ == "__main__":

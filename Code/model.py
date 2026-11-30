@@ -400,17 +400,19 @@ def sample_balanced_pairs(
     # -----------------------------------------------------------------------
     # 第一步: 确定正样本对 pos_pairs (标签 = 1.0)
     # -----------------------------------------------------------------------
+    # 无论是否有外部 Must-link 先验，始终保留所有 contig 与自身的配对 [[0,0], [1,1], ...]
+    # 在模型训练模式 (model.train) 下，Dropout(0.2) 会对同一特征生成两个不同的扰动视图 (SimCLR/SimCSE 范式)。
+    self_pairs = np.stack([
+        np.arange(num_contigs, dtype=np.int64),
+        np.arange(num_contigs, dtype=np.int64)
+    ], axis=1)
+
     if len(must_pairs) > 0:
-        # 情况 A: 有外部 Must-link 先验正样本，直接全部采用
-        pos_pairs = np.array(must_pairs, dtype=np.int64)
+        # 若有外部 Must-link 先验正样本，与自身配对合并作为正样本
+        must_arr = np.array(must_pairs, dtype=np.int64)
+        pos_pairs = np.concatenate([self_pairs, must_arr], axis=0)
     else:
-        # 情况 B (自监督兜底机制): 若未提供任何外部 Must-link 先验，
-        # 将各 contig 与自身配对 [[0,0], [1,1], ...] 作为正样本对。
-        # 在模型训练模式 (model.train) 下，Dropout(0.2) 会对同一特征生成两个不同的扰动视图 (SimCLR/SimCSE 范式)。
-        pos_pairs = np.stack([
-            np.arange(num_contigs, dtype=np.int64),
-            np.arange(num_contigs, dtype=np.int64)
-        ], axis=1)
+        pos_pairs = self_pairs
 
     # 以正样本数 n_pos 为基准，按 1 : neg_ratio 算出需要凑齐的目标负样本数量 n_neg_target
     n_pos = len(pos_pairs)

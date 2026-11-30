@@ -49,6 +49,8 @@ def analyze_coverage(coverage_dir: Path):
         depths = df["totalAvgDepth"].values
 
         n50 = calc_n50(lens)
+        lt1000_cnt = int((lens < 1000).sum())
+        lt1000_pct = (lt1000_cnt / len(lens) * 100.0) if len(lens) > 0 else 0.0
         total_contigs += len(lens)
         sample_bp = lens.sum()
         total_bp += sample_bp
@@ -57,6 +59,8 @@ def analyze_coverage(coverage_dir: Path):
         records.append({
             "Sample": sample_name,
             "Contigs": len(lens),
+            "Lt1000_Cnt": lt1000_cnt,
+            "Lt1000_%": round(lt1000_pct, 2),
             "Total_Mb": round(sample_bp / 1e6, 2),
             "Min_Len": int(lens.min()),
             "Median_Len": int(np.median(lens)),
@@ -73,9 +77,16 @@ def analyze_coverage(coverage_dir: Path):
 
     all_lens_arr = np.array(all_lengths)
     overall_n50 = calc_n50(all_lens_arr)
+    global_lt1000_mask = all_lens_arr < 1000
+    global_lt1000_cnt = int(global_lt1000_mask.sum())
+    global_lt1000_pct = (global_lt1000_cnt / total_contigs * 100.0) if total_contigs > 0 else 0.0
+    global_lt1000_bp = int(all_lens_arr[global_lt1000_mask].sum())
+    global_lt1000_bp_pct = (global_lt1000_bp / total_bp * 100.0) if total_bp > 0 else 0.0
     print("-" * 80)
     print(f"总样本数: {len(files)}")
     print(f"Contig 总数: {total_contigs:,}")
+    print(f"长度 < 1000 的 Contig: {global_lt1000_cnt:,} / {total_contigs:,} ({global_lt1000_pct:.2f}%), "
+          f"占总碱基数: {global_lt1000_bp / 1e6:,.2f} Mb ({global_lt1000_bp_pct:.2f}%)")
     print(f"总碱基数: {total_bp / 1e6:,.2f} Mb (~{total_bp / 1e9:.2f} Gb)")
     print(f"全局 Contig 长度: Min={all_lens_arr.min()}, Median={int(np.median(all_lens_arr))}, "
           f"Mean={all_lens_arr.mean():.1f}, N50={overall_n50}, Max={all_lens_arr.max():,}")
@@ -177,7 +188,7 @@ def main():
     parser.add_argument(
         "--data_dir",
         type=str,
-        default="数据/联调数据",
+        default="C://Users//guqian//Desktop//数据/联调数据",
         help="数据根目录路径（默认: 数据/联调数据）"
     )
     args = parser.parse_args()
