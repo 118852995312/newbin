@@ -701,7 +701,7 @@ def train_model(
         num_batches = 0
 
         group_order = rng.permutation(len(train_groups))
-        for g_idx in group_order:
+        for step_idx, g_idx in enumerate(group_order, start=1):
             g_feats, g_must, g_cannot = train_groups[g_idx]
             epoch_pairs, epoch_labels = sample_balanced_pairs(
                 num_contigs=len(g_feats),
@@ -711,22 +711,22 @@ def train_model(
                 rng=rng
             )
 
-            dataset = PairwiseContigDataset(g_feats, epoch_pairs, epoch_labels)
-            actual_batch_size = max(1, min(batchsize, len(dataset)))
-            drop_last = len(dataset) > actual_batch_size
+            # 将当前样本特征整块放入目标设备，直接按 Batch 切片向量化索引，跳过 DataLoader 逐条开销
+            g_feats_t = torch.from_numpy(g_feats).to(device=device, dtype=torch.float32)
+            n_total = len(epoch_pairs)
+            actual_batch_size = max(1, min(batchsize, n_total))
+            drop_last = n_total > actual_batch_size
+            limit = (n_total // actual_batch_size) * actual_batch_size if drop_last else n_total
 
-            dataloader = DataLoader(
-                dataset,
-                batch_size=actual_batch_size,
-                shuffle=True,
-                drop_last=drop_last,
-                num_workers=0
-            )
+            group_loss_accum = 0.0
+            group_batches = 0
 
-            for x1, x2, labels in dataloader:
-                x1 = x1.to(device=device, dtype=torch.float32)
-                x2 = x2.to(device=device, dtype=torch.float32)
-                labels = labels.to(device=device, dtype=torch.float32)
+            for start in range(0, limit, actual_batch_size):
+                end = min(start + actual_batch_size, limit)
+                batch_idx = torch.from_numpy(epoch_pairs[start:end]).to(device=device, dtype=torch.long)
+                x1 = g_feats_t[batch_idx[:, 0]]
+                x2 = g_feats_t[batch_idx[:, 1]]
+                labels = torch.from_numpy(epoch_labels[start:end]).to(device=device, dtype=torch.float32)
 
                 (z1, z2), (zc1, zc2) = model(x1, x2, return_zc=True)
                 d_shape1 = extract_shape_features(x1)
@@ -740,19 +740,28 @@ def train_model(
                 )
 
                 loss = loss_dict['total_loss']
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
                 optimizer.step()
 
-                total_loss_accum += loss.item()
+                loss_val = loss.item()
+                total_loss_accum += loss_val
+                group_loss_accum += loss_val
                 m_loss = loss_dict['main_loss']
                 c_loss = loss_dict['co_loss']
                 main_loss_accum += m_loss.item() if isinstance(m_loss, torch.Tensor) else m_loss
                 co_loss_accum += c_loss.item() if isinstance(c_loss, torch.Tensor) else c_loss
                 num_batches += 1
+                group_batches += 1
 
-            del epoch_pairs, epoch_labels, dataset, dataloader
+            if len(train_groups) > 1 and group_batches > 0:
+                logger.info(
+                    f"  Epoch [{epoch:02d}/{epochs:02d}] 样本组 [{step_idx}/{len(train_groups)}] "
+                    f"完成 ({group_batches} batches, avg_loss={group_loss_accum / group_batches:.4f})"
+                )
+
+            del g_feats_t, epoch_pairs, epoch_labels
 
         scheduler.step()
 
