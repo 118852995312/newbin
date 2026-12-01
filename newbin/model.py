@@ -409,7 +409,7 @@ def sample_balanced_pairs(
 
     if len(must_pairs) > 0:
         # 若有外部 Must-link 先验正样本，与自身配对合并作为正样本
-        must_arr = np.array(must_pairs, dtype=np.int64)
+        must_arr = np.asarray(must_pairs, dtype=np.int64)
         pos_pairs = np.concatenate([self_pairs, must_arr], axis=0)
     else:
         pos_pairs = self_pairs
@@ -421,14 +421,14 @@ def sample_balanced_pairs(
     # -----------------------------------------------------------------------
     # 第二步: 负样本对采样与平衡 neg_pairs (标签 = 0.0)
     # -----------------------------------------------------------------------
-    if len(cannot_pairs) >= n_neg_target:
+    cannot_arr = np.asarray(cannot_pairs, dtype=np.int64).reshape(-1, 2) if len(cannot_pairs) > 0 else np.empty((0, 2), dtype=np.int64)
+    if len(cannot_arr) >= n_neg_target:
         # 情况 1: 先验负对 (cannot_pairs) 数量充足，直接从中无放回地随机抽取 n_neg_target 对
-        chosen_idx = rng.choice(len(cannot_pairs), size=n_neg_target, replace=False)
-        neg_pairs = np.array(cannot_pairs, dtype=np.int64)[chosen_idx]
+        chosen_idx = rng.choice(len(cannot_arr), size=n_neg_target, replace=False)
+        neg_pairs = cannot_arr[chosen_idx]
     else:
         # 情况 2: 先验负对不足或为空 -> 先全盘收下已有的 cannot_pairs，差额部分用全库随机配对补齐
-        sampled_prior = [list(p) for p in cannot_pairs]
-        needed = n_neg_target - len(sampled_prior)  # 还需要随机补齐的负样本对数
+        needed = n_neg_target - len(cannot_arr)  # 还需要随机补齐的负样本对数
 
         # 圆盘走步法随机抽取 needed 对不同的 Contig，100% 保证 idx1 != idx2：
         # 1) 在 0 ~ num_contigs-1 中随机抽取第一条 Contig 起点 idx1
@@ -438,9 +438,8 @@ def sample_balanced_pairs(
         # 3) 起点加偏移量对总数取模，得到绝对不与 idx1 重合的第二条 Contig idx2
         idx2 = (idx1 + offset) % num_contigs
 
-        rand_neg = np.stack([idx1, idx2], axis=1).tolist()
-        all_neg = sampled_prior + rand_neg
-        neg_pairs = np.array(all_neg, dtype=np.int64)
+        rand_neg = np.stack([idx1, idx2], axis=1)
+        neg_pairs = np.concatenate([cannot_arr, rand_neg], axis=0) if len(cannot_arr) > 0 else rand_neg
 
     # -----------------------------------------------------------------------
     # 第三步: 组合正负样本对，打上 1.0 / 0.0 标签并随机洗牌打乱 (Shuffle)
@@ -453,6 +452,51 @@ def sample_balanced_pairs(
 
     perm = rng.permutation(len(all_pairs))
     return all_pairs[perm], all_labels[perm]
+
+
+def _load_constraint_pairs(
+    constraint_files: Optional[Union[str, List[str]]],
+    sample_maps: List[Tuple[dict, int]],
+    global_map: dict,
+    logger: logging.Logger,
+    label_name: str,
+) -> np.ndarray:
+    """向量化读取约束文件 (must_link / cannot_link)，支持按样本偏移量独立映射与无向去重。"""
+    if not constraint_files:
+        return np.empty((0, 2), dtype=np.int64)
+
+    files = [constraint_files] if isinstance(constraint_files, str) else list(constraint_files)
+    use_per_sample = len(sample_maps) > 1 and len(files) == len(sample_maps)
+    chunks = []
+
+    for idx, cf in enumerate(files):
+        if not cf or not isinstance(cf, str) or not os.path.exists(cf):
+            continue
+        cmap, offset = sample_maps[idx] if use_per_sample else (global_map, 0)
+        try:
+            df_c = pd.read_csv(cf, header=None, usecols=[0, 1], dtype=str)
+        except pd.errors.EmptyDataError:
+            continue
+        except Exception as e:
+            logger.warning(f"读取 {label_name} 文件 {cf} 出错: {e}")
+            continue
+
+        if df_c.empty:
+            continue
+
+        idx1 = df_c[0].str.strip().map(cmap)
+        idx2 = df_c[1].str.strip().map(cmap)
+        valid = idx1.notna() & idx2.notna() & (idx1 != idx2)
+        if valid.any():
+            arr1 = idx1[valid].to_numpy(dtype=np.int64) + offset
+            arr2 = idx2[valid].to_numpy(dtype=np.int64) + offset
+            chunks.append(np.column_stack([np.minimum(arr1, arr2), np.maximum(arr1, arr2)]))
+
+    if not chunks:
+        return np.empty((0, 2), dtype=np.int64)
+
+    all_pairs = np.concatenate(chunks, axis=0)
+    return np.unique(all_pairs, axis=0)
 
 
 def train_model(
@@ -541,12 +585,19 @@ def train_model(
     if isinstance(data, str):
         data = [data]
 
-    if mode == 'single':
-        train_df = pd.read_csv(data[0], index_col=0)
-    else:
-        train_df = pd.concat([pd.read_csv(f, index_col=0) for f in data])
+    data_files = [data[0]] if mode == 'single' else list(data)
+    dfs = []
+    sample_maps = []
+    offset = 0
+    for f in data_files:
+        df_i = pd.read_csv(f, index_col=0)
+        df_i.index = df_i.index.astype(str).str.strip()
+        local_map = {name: idx for idx, name in enumerate(df_i.index)}
+        sample_maps.append((local_map, offset))
+        offset += len(df_i)
+        dfs.append(df_i)
 
-    train_df.index = train_df.index.astype(str)
+    train_df = dfs[0] if len(dfs) == 1 else pd.concat(dfs)
     train_data = train_df.values.astype(np.float32)
     contig2idx = {name: idx for idx, name in enumerate(train_df.index)}
     num_features = train_data.shape[1]
@@ -554,41 +605,9 @@ def train_model(
     if len(train_data) < 2:
         raise ValueError(f"特征表中的 contig 数量必须大于等于 2，当前仅为 {len(train_data)}。")
 
-    # 1.2 读取 must-link (正对) 约束
-    must_pairs = []
-    if must_link:
-        must_files = [must_link] if isinstance(must_link, str) else must_link
-        for mf in must_files:
-            if mf and isinstance(mf, str) and os.path.exists(mf):
-                try:
-                    raw_must = pd.read_csv(mf, header=None).values
-                    if raw_must.ndim == 2 and raw_must.shape[1] >= 2:
-                        for row in raw_must:
-                            c1, c2 = str(row[0]).strip(), str(row[1]).strip()
-                            if c1 in contig2idx and c2 in contig2idx and c1 != c2:
-                                must_pairs.append((contig2idx[c1], contig2idx[c2]))
-                except Exception as e:
-                    logger.warning(f"读取 must_link 文件 {mf} 出错: {e}")
-
-    # 1.3 读取 cannot-link (负对) 约束
-    cannot_pairs = []
-    if cannot_link:
-        cannot_files = [cannot_link] if isinstance(cannot_link, str) else cannot_link
-        for cf in cannot_files:
-            if cf and isinstance(cf, str) and os.path.exists(cf):
-                try:
-                    raw_cannot = pd.read_csv(cf, header=None).values
-                    if raw_cannot.ndim == 2 and raw_cannot.shape[1] >= 2:
-                        for row in raw_cannot:
-                            c1, c2 = str(row[0]).strip(), str(row[1]).strip()
-                            if c1 in contig2idx and c2 in contig2idx and c1 != c2:
-                                cannot_pairs.append((contig2idx[c1], contig2idx[c2]))
-                except Exception as e:
-                    logger.warning(f"读取 cannot_link 文件 {cf} 出错: {e}")
-
-    # 1.4 无向约束去重规范化
-    must_pairs = list(set([tuple(sorted(p)) for p in must_pairs]))
-    cannot_pairs = list(set([tuple(sorted(p)) for p in cannot_pairs]))
+    # 1.2 & 1.3 向量化读取 must-link (正对) 与 cannot-link (负对) 约束并无向去重
+    must_pairs = _load_constraint_pairs(must_link, sample_maps, contig2idx, logger, "must_link")
+    cannot_pairs = _load_constraint_pairs(cannot_link, sample_maps, contig2idx, logger, "cannot_link")
 
     logger.info(f"特征矩阵加载完成: contig数={len(train_df)}, 特征维度={num_features}")
     if len(must_pairs) > 0:

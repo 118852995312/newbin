@@ -229,27 +229,46 @@ dispatch_jobs() {
 }
 
 # ------------------------------------------------------------------------------
-# 主流程编排 (仅执行阶段 1: 数据处理 prepare_for_newbin.py，覆盖所有样本)
+# 主流程编排 (仅执行阶段 2: 多样本联合训练 + 全量 must_link.csv)
 # ------------------------------------------------------------------------------
 {
     GLOBAL_START=$(date +%s)
 
-    dispatch_jobs prepare_sample "阶段 1: 数据处理与 must_link 生成 (prepare_for_newbin.py)" "${SAMPLE_LIST[@]}"
+    # 阶段 1: 数据处理 (已于此前完成)
+    # dispatch_jobs prepare_sample "阶段 1: 数据处理与 must_link 生成 (prepare_for_newbin.py)" "${SAMPLE_LIST[@]}"
 
-    # --------------------------------------------------------------------------
-    # 以下阶段 2/3/4 (训练、分箱与评估) 暂按需注释，待数据处理完成后启用
-    # --------------------------------------------------------------------------
-    # if [[ "$PIPELINE_MODE" == "joint" ]]; then
-    #     ...
-    #     dispatch_jobs bin_and_eval_sample "阶段 3/3: 双轨增强图分箱与基准评估" "${SAMPLE_LIST[@]}"
-    # else
-    #     dispatch_jobs bin_and_eval_sample "阶段 3: 样本分箱与基准评估" "${SAMPLE_LIST[@]}"
-    # fi
+    echo -e "\n${BOLD}${YELLOW}>>> [阶段 2: 多样本联合训练] 汇聚 ${#SAMPLE_LIST[@]} 个样本的 data.csv 与 must_link.csv 训练全局模型...${NC}"
+    ALL_DATA_CSVS=()
+    ALL_MUST_LINKS=()
+    for s in "${SAMPLE_LIST[@]}"; do
+        ALL_DATA_CSVS+=("${OUTPUT_BASE}/${s}/data.csv")
+        if [[ -f "${OUTPUT_BASE}/${s}/must_link.csv" ]]; then
+            ALL_MUST_LINKS+=("${OUTPUT_BASE}/${s}/must_link.csv")
+        fi
+    done
+
+    mkdir -p "${OUTPUT_BASE}/joint_model"
+    MUST_LINK_ARGS=()
+    if [[ "${#ALL_MUST_LINKS[@]}" -gt 0 ]]; then
+        MUST_LINK_ARGS=(--must-link "${ALL_MUST_LINKS[@]}")
+    fi
+
+    $RUN newbin train_self \
+        --train-from-many \
+        -d "${ALL_DATA_CSVS[@]}" \
+        "${MUST_LINK_ARGS[@]}" \
+        -o "${OUTPUT_BASE}/joint_model" \
+        --epochs "$EPOCHS" \
+        --batch-size "$BATCH_SIZE" \
+        --engine "$DEVICE"
+
+    # 阶段 3/4 (分箱与评估) 暂按需注释，待联合训练完成后启用
+    # dispatch_jobs bin_and_eval_sample "阶段 3/3: 双轨增强图分箱与基准评估" "${SAMPLE_LIST[@]}"
 
     GLOBAL_END=$(date +%s)
     echo -e "\n${CYAN}==============================================================================${NC}"
-    echo -e "${BOLD}${GREEN}✔ 所有样本数据处理完成 (must_pairs_per_contig=${MUST_PAIRS_PER_CONTIG})！总耗时: $((GLOBAL_END - GLOBAL_START)) 秒${NC}"
-    echo -e "  - 输出目录: ${OUTPUT_BASE}/<样本名>/"
+    echo -e "${BOLD}${GREEN}✔ 全局联合模型训练完成！总耗时: $((GLOBAL_END - GLOBAL_START)) 秒${NC}"
+    echo -e "  - 模型权重: ${OUTPUT_BASE}/joint_model/model.pt"
     echo -e "  - 完整运行日志: ${LOG_FILE}"
     echo -e "${CYAN}==============================================================================${NC}\n"
 } 2>&1 | tee -a "$LOG_FILE"
