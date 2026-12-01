@@ -599,34 +599,75 @@ def train_model(
         data = [data]
 
     data_files = [data[0]] if mode == 'single' else list(data)
-    dfs = []
-    sample_maps = []
-    offset = 0
-    for f in data_files:
-        df_i = pd.read_csv(f, index_col=0)
-        df_i.index = df_i.index.astype(str).str.strip()
-        local_map = {name: idx for idx, name in enumerate(df_i.index)}
-        sample_maps.append((local_map, offset))
-        offset += len(df_i)
-        dfs.append(df_i)
+    must_files = [must_link] if isinstance(must_link, str) else (list(must_link) if must_link else [])
+    cannot_files = [cannot_link] if isinstance(cannot_link, str) else (list(cannot_link) if cannot_link else [])
 
-    train_df = dfs[0] if len(dfs) == 1 else pd.concat(dfs)
-    train_data = train_df.values.astype(np.float32)
-    contig2idx = {name: idx for idx, name in enumerate(train_df.index)}
-    num_features = train_data.shape[1]
+    can_per_sample = (
+        len(data_files) == 1
+        or (len(must_files) in (0, len(data_files)) and len(cannot_files) in (0, len(data_files)))
+    )
 
-    if len(train_data) < 2:
-        raise ValueError(f"特征表中的 contig 数量必须大于等于 2，当前仅为 {len(train_data)}。")
+    train_groups = []
+    total_contigs = 0
+    total_must = 0
+    total_cannot = 0
+    num_features = None
 
-    # 1.2 & 1.3 向量化读取 must-link (正对) 与 cannot-link (负对) 约束并无向去重
-    must_pairs = _load_constraint_pairs(must_link, sample_maps, contig2idx, logger, "must_link")
-    cannot_pairs = _load_constraint_pairs(cannot_link, sample_maps, contig2idx, logger, "cannot_link")
-
-    logger.info(f"特征矩阵加载完成: contig数={len(train_df)}, 特征维度={num_features}")
-    if len(must_pairs) > 0:
-        logger.info(f"先验约束解析完成: 有效Must-link对数={len(must_pairs)}, 有效Cannot-link对数={len(cannot_pairs)}")
+    if can_per_sample:
+        for i, f in enumerate(data_files):
+            df_i = pd.read_csv(f, index_col=0)
+            df_i.index = df_i.index.astype(str).str.strip()
+            feats_i = df_i.values.astype(np.float32)
+            if num_features is None:
+                num_features = feats_i.shape[1]
+            if len(feats_i) < 2:
+                logger.warning(f"样本 {f} 的 contig 数量不足 2 ({len(feats_i)})，已跳过。")
+                continue
+            local_map_i = {name: idx for idx, name in enumerate(df_i.index)}
+            must_i = _load_constraint_pairs(
+                [must_files[i]] if must_files else None, [(local_map_i, 0)], local_map_i, logger, "must_link"
+            )
+            cannot_i = _load_constraint_pairs(
+                [cannot_files[i]] if cannot_files else None, [(local_map_i, 0)], local_map_i, logger, "cannot_link"
+            )
+            train_groups.append((feats_i, must_i, cannot_i))
+            total_contigs += len(feats_i)
+            total_must += len(must_i)
+            total_cannot += len(cannot_i)
     else:
-        logger.info(f"未检测到外部 Must-link 先验，启用自监督扰动对构建正样本。有效Cannot-link对数={len(cannot_pairs)}")
+        dfs = []
+        sample_maps = []
+        offset = 0
+        for f in data_files:
+            df_i = pd.read_csv(f, index_col=0)
+            df_i.index = df_i.index.astype(str).str.strip()
+            local_map = {name: idx for idx, name in enumerate(df_i.index)}
+            sample_maps.append((local_map, offset))
+            offset += len(df_i)
+            dfs.append(df_i)
+
+        train_df = dfs[0] if len(dfs) == 1 else pd.concat(dfs)
+        train_data = train_df.values.astype(np.float32)
+        contig2idx = {name: idx for idx, name in enumerate(train_df.index)}
+        num_features = train_data.shape[1]
+
+        must_pairs = _load_constraint_pairs(must_link, sample_maps, contig2idx, logger, "must_link")
+        cannot_pairs = _load_constraint_pairs(cannot_link, sample_maps, contig2idx, logger, "cannot_link")
+        train_groups.append((train_data, must_pairs, cannot_pairs))
+        total_contigs = len(train_data)
+        total_must = len(must_pairs)
+        total_cannot = len(cannot_pairs)
+
+    if total_contigs < 2 or not train_groups:
+        raise ValueError(f"特征表中的 contig 数量必须大于等于 2，当前仅为 {total_contigs}。")
+
+    logger.info(
+        f"特征矩阵加载完成: 样本组数={len(train_groups)}, contig总数={total_contigs}, 特征维度={num_features}"
+    )
+    if total_must > 0:
+        logger.info(f"先验约束解析完成: 有效Must-link对数={total_must}, 有效Cannot-link对数={total_cannot}")
+    else:
+        logger.info(f"未检测到外部 Must-link 先验，启用自监督扰动对构建正样本。有效Cannot-link对数={total_cannot}")
 
     # ---------------------------------------------------------------
     # 2. 初始化网络、联合损失与优化器
@@ -650,64 +691,68 @@ def train_model(
     logger.info(f"开始训练模型: 轮数={epochs}, 批大小={batchsize}, 损失类型={main_loss_type}, 设备={device}")
 
     # ---------------------------------------------------------------
-    # 3. 训练主循环
+    # 3. 训练主循环 (Epoch 内逐样本轮流采样训练，控制峰值内存)
     # ---------------------------------------------------------------
     for epoch in range(1, epochs + 1):
-        # 每个 epoch 重新均衡采样负对并打乱
-        epoch_pairs, epoch_labels = sample_balanced_pairs(
-            num_contigs=len(train_data),
-            must_pairs=must_pairs,
-            cannot_pairs=cannot_pairs,
-            neg_ratio=neg_ratio,
-            rng=rng
-        )
-
-        dataset = PairwiseContigDataset(train_data, epoch_pairs, epoch_labels)
-        actual_batch_size = max(1, min(batchsize, len(dataset)))
-        drop_last = len(dataset) > actual_batch_size
-
-        dataloader = DataLoader(
-            dataset,
-            batch_size=actual_batch_size,
-            shuffle=True,
-            drop_last=drop_last,
-            num_workers=0
-        )
-
         model.train()
         total_loss_accum = 0.0
         main_loss_accum = 0.0
         co_loss_accum = 0.0
         num_batches = 0
 
-        for x1, x2, labels in dataloader:
-            x1 = x1.to(device=device, dtype=torch.float32)
-            x2 = x2.to(device=device, dtype=torch.float32)
-            labels = labels.to(device=device, dtype=torch.float32)
-
-            (z1, z2), (zc1, zc2) = model(x1, x2, return_zc=True)
-            d_shape1 = extract_shape_features(x1)
-            d_shape2 = extract_shape_features(x2)
-
-            loss_dict = criterion.forward_pairwise(
-                z1=z1, z2=z2,
-                zc1=zc1, zc2=zc2,
-                d_shape1=d_shape1, d_shape2=d_shape2,
-                labels=labels
+        group_order = rng.permutation(len(train_groups))
+        for g_idx in group_order:
+            g_feats, g_must, g_cannot = train_groups[g_idx]
+            epoch_pairs, epoch_labels = sample_balanced_pairs(
+                num_contigs=len(g_feats),
+                must_pairs=g_must,
+                cannot_pairs=g_cannot,
+                neg_ratio=neg_ratio,
+                rng=rng
             )
 
-            loss = loss_dict['total_loss']
-            optimizer.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
-            optimizer.step()
+            dataset = PairwiseContigDataset(g_feats, epoch_pairs, epoch_labels)
+            actual_batch_size = max(1, min(batchsize, len(dataset)))
+            drop_last = len(dataset) > actual_batch_size
 
-            total_loss_accum += loss.item()
-            m_loss = loss_dict['main_loss']
-            c_loss = loss_dict['co_loss']
-            main_loss_accum += m_loss.item() if isinstance(m_loss, torch.Tensor) else m_loss
-            co_loss_accum += c_loss.item() if isinstance(c_loss, torch.Tensor) else c_loss
-            num_batches += 1
+            dataloader = DataLoader(
+                dataset,
+                batch_size=actual_batch_size,
+                shuffle=True,
+                drop_last=drop_last,
+                num_workers=0
+            )
+
+            for x1, x2, labels in dataloader:
+                x1 = x1.to(device=device, dtype=torch.float32)
+                x2 = x2.to(device=device, dtype=torch.float32)
+                labels = labels.to(device=device, dtype=torch.float32)
+
+                (z1, z2), (zc1, zc2) = model(x1, x2, return_zc=True)
+                d_shape1 = extract_shape_features(x1)
+                d_shape2 = extract_shape_features(x2)
+
+                loss_dict = criterion.forward_pairwise(
+                    z1=z1, z2=z2,
+                    zc1=zc1, zc2=zc2,
+                    d_shape1=d_shape1, d_shape2=d_shape2,
+                    labels=labels
+                )
+
+                loss = loss_dict['total_loss']
+                optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                optimizer.step()
+
+                total_loss_accum += loss.item()
+                m_loss = loss_dict['main_loss']
+                c_loss = loss_dict['co_loss']
+                main_loss_accum += m_loss.item() if isinstance(m_loss, torch.Tensor) else m_loss
+                co_loss_accum += c_loss.item() if isinstance(c_loss, torch.Tensor) else c_loss
+                num_batches += 1
+
+            del epoch_pairs, epoch_labels, dataset, dataloader
 
         scheduler.step()
 
