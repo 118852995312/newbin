@@ -400,16 +400,17 @@ def sample_balanced_pairs(
     # -----------------------------------------------------------------------
     # 第一步: 确定正样本对 pos_pairs (标签 = 1.0)
     # -----------------------------------------------------------------------
+    # 总 contig 数在 20 亿以内时使用 int32 索引，内存占用减半
+    idx_dtype = np.int32 if num_contigs < 2_000_000_000 else np.int64
+
     # 无论是否有外部 Must-link 先验，始终保留所有 contig 与自身的配对 [[0,0], [1,1], ...]
     # 在模型训练模式 (model.train) 下，Dropout(0.2) 会对同一特征生成两个不同的扰动视图 (SimCLR/SimCSE 范式)。
-    self_pairs = np.stack([
-        np.arange(num_contigs, dtype=np.int64),
-        np.arange(num_contigs, dtype=np.int64)
-    ], axis=1)
+    self_idx = np.arange(num_contigs, dtype=idx_dtype)
+    self_pairs = np.stack([self_idx, self_idx], axis=1)
 
     if len(must_pairs) > 0:
         # 若有外部 Must-link 先验正样本，与自身配对合并作为正样本
-        must_arr = np.asarray(must_pairs, dtype=np.int64)
+        must_arr = np.asarray(must_pairs, dtype=idx_dtype)
         pos_pairs = np.concatenate([self_pairs, must_arr], axis=0)
     else:
         pos_pairs = self_pairs
@@ -421,7 +422,7 @@ def sample_balanced_pairs(
     # -----------------------------------------------------------------------
     # 第二步: 负样本对采样与平衡 neg_pairs (标签 = 0.0)
     # -----------------------------------------------------------------------
-    cannot_arr = np.asarray(cannot_pairs, dtype=np.int64).reshape(-1, 2) if len(cannot_pairs) > 0 else np.empty((0, 2), dtype=np.int64)
+    cannot_arr = np.asarray(cannot_pairs, dtype=idx_dtype).reshape(-1, 2) if len(cannot_pairs) > 0 else np.empty((0, 2), dtype=idx_dtype)
     if len(cannot_arr) >= n_neg_target:
         # 情况 1: 先验负对 (cannot_pairs) 数量充足，直接从中无放回地随机抽取 n_neg_target 对
         chosen_idx = rng.choice(len(cannot_arr), size=n_neg_target, replace=False)
@@ -432,9 +433,9 @@ def sample_balanced_pairs(
 
         # 圆盘走步法随机抽取 needed 对不同的 Contig，100% 保证 idx1 != idx2：
         # 1) 在 0 ~ num_contigs-1 中随机抽取第一条 Contig 起点 idx1
-        idx1 = rng.choice(num_contigs, size=needed, replace=True)
+        idx1 = rng.choice(num_contigs, size=needed, replace=True).astype(idx_dtype, copy=False)
         # 2) 随机生成 1 ~ num_contigs-1 的顺时针走步偏移量 offset（绝不走 0 步或满圈 num_contigs 步）
-        offset = 1 + rng.choice(num_contigs - 1, size=needed, replace=True)
+        offset = (1 + rng.choice(num_contigs - 1, size=needed, replace=True)).astype(idx_dtype, copy=False)
         # 3) 起点加偏移量对总数取模，得到绝对不与 idx1 重合的第二条 Contig idx2
         idx2 = (idx1 + offset) % num_contigs
 
@@ -442,16 +443,24 @@ def sample_balanced_pairs(
         neg_pairs = np.concatenate([cannot_arr, rand_neg], axis=0) if len(cannot_arr) > 0 else rand_neg
 
     # -----------------------------------------------------------------------
-    # 第三步: 组合正负样本对，打上 1.0 / 0.0 标签并随机洗牌打乱 (Shuffle)
+    # 第三步: 组合正负样本对，打上 1.0 / 0.0 标签并原地洗牌打乱 (避免翻倍内存拷贝)
     # -----------------------------------------------------------------------
-    all_pairs = np.concatenate([pos_pairs, neg_pairs], axis=0)
-    all_labels = np.concatenate([
-        np.ones(len(pos_pairs), dtype=np.float32),
-        np.zeros(len(neg_pairs), dtype=np.float32)
-    ], axis=0)
+    n_neg = len(neg_pairs)
+    total_pairs = n_pos + n_neg
+    all_pairs = np.empty((total_pairs, 2), dtype=idx_dtype)
+    all_pairs[:n_pos] = pos_pairs
+    all_pairs[n_pos:] = neg_pairs
+    del pos_pairs, neg_pairs
 
-    perm = rng.permutation(len(all_pairs))
-    return all_pairs[perm], all_labels[perm]
+    all_labels = np.empty(total_pairs, dtype=np.float32)
+    all_labels[:n_pos] = 1.0
+    all_labels[n_pos:] = 0.0
+
+    rng_state = rng.bit_generator.state
+    rng.shuffle(all_pairs, axis=0)
+    rng.bit_generator.state = rng_state
+    rng.shuffle(all_labels)
+    return all_pairs, all_labels
 
 
 def _load_constraint_pairs(
@@ -462,8 +471,11 @@ def _load_constraint_pairs(
     label_name: str,
 ) -> np.ndarray:
     """向量化读取约束文件 (must_link / cannot_link)，支持按样本偏移量独立映射与无向去重。"""
+    total_contigs = sum(len(m[0]) for m in sample_maps)
+    idx_dtype = np.int32 if total_contigs < 2_000_000_000 else np.int64
+
     if not constraint_files:
-        return np.empty((0, 2), dtype=np.int64)
+        return np.empty((0, 2), dtype=idx_dtype)
 
     files = [constraint_files] if isinstance(constraint_files, str) else list(constraint_files)
     use_per_sample = len(sample_maps) > 1 and len(files) == len(sample_maps)
@@ -488,14 +500,15 @@ def _load_constraint_pairs(
         idx2 = df_c[1].str.strip().map(cmap)
         valid = idx1.notna() & idx2.notna() & (idx1 != idx2)
         if valid.any():
-            arr1 = idx1[valid].to_numpy(dtype=np.int64) + offset
-            arr2 = idx2[valid].to_numpy(dtype=np.int64) + offset
+            arr1 = idx1[valid].to_numpy(dtype=idx_dtype) + offset
+            arr2 = idx2[valid].to_numpy(dtype=idx_dtype) + offset
             chunks.append(np.column_stack([np.minimum(arr1, arr2), np.maximum(arr1, arr2)]))
 
     if not chunks:
-        return np.empty((0, 2), dtype=np.int64)
+        return np.empty((0, 2), dtype=idx_dtype)
 
     all_pairs = np.concatenate(chunks, axis=0)
+    del chunks
     return np.unique(all_pairs, axis=0)
 
 
