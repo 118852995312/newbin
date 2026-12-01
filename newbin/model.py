@@ -755,10 +755,13 @@ def train_model(
                 num_batches += 1
                 group_batches += 1
 
-            if len(train_groups) > 1 and group_batches > 0:
+            if group_batches > 0:
+                n_pos_g = len(g_feats) + len(g_must)
+                n_neg_g = n_total - n_pos_g
                 logger.info(
-                    f"  Epoch [{epoch:02d}/{epochs:02d}] 样本组 [{step_idx}/{len(train_groups)}] "
-                    f"完成 ({group_batches} batches, avg_loss={group_loss_accum / group_batches:.4f})"
+                    f"  Epoch [{epoch:02d}/{epochs:02d}] 样本 [{step_idx}/{len(train_groups)}] "
+                    f"训练条数={n_total:,} (正={n_pos_g:,}, 负={n_neg_g:,}) - "
+                    f"{group_batches} batches, avg_loss={group_loss_accum / group_batches:.4f}"
                 )
 
             del g_feats_t, epoch_pairs, epoch_labels
